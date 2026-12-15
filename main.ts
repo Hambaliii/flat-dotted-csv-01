@@ -1,14 +1,17 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
+const NEEDS_QUOTE = /[,"\n\r]/;
+const isArray = Array.isArray;
+
 function escapeField(s) {
-  if (s.indexOf('"') !== -1) {
-    return '"' + s.replaceAll('"', '""') + '"';
+  if (!NEEDS_QUOTE.test(s)) {
+    return s;
   }
-  if (s.indexOf(',') !== -1 || s.indexOf('\n') !== -1 || s.indexOf('\r') !== -1) {
+  if (s.indexOf('"') === -1) {
     return '"' + s + '"';
   }
-  return s;
+  return '"' + s.replaceAll('"', '""') + '"';
 }
 
 function processText(text) {
@@ -16,7 +19,9 @@ function processText(text) {
   const rowCount = rows.length;
 
   // Interned dotted paths: path id -> full dotted name, cached column slot,
-  // and a per-parent dictionary from raw key to child path id.
+  // and a per-parent dictionary from raw key to child path id. Column
+  // identity is the dotted name, so a literal "a.b" key and a nested
+  // a -> b path resolve to the same column.
   const pathNames = [];
   const pathSlots = [];
   const childrenMaps = [];
@@ -28,21 +33,23 @@ function processText(text) {
 
   const rowsCells = new Array(rowCount);
 
-  // Explicit walk stack (parallel arrays, reused across rows).
+  // Walk stack: parallel arrays reused across every row, driven by an
+  // explicit top index so the hot loop never reallocates or resizes.
   const stackObjs = [];
   const stackParents = [];
 
   for (let r = 0; r < rowCount; r++) {
     const cells = [];
     rowsCells[r] = cells;
-    stackObjs.length = 0;
-    stackParents.length = 0;
-    stackObjs.push(rows[r]);
-    stackParents.push(-1);
+    let top = 0;
+    stackObjs[top] = rows[r];
+    stackParents[top] = -1;
+    top++;
 
-    while (stackObjs.length > 0) {
-      const obj = stackObjs.pop();
-      const parentPath = stackParents.pop();
+    while (top > 0) {
+      top--;
+      const obj = stackObjs[top];
+      const parentPath = stackParents[top];
 
       let cmap;
       if (parentPath === -1) {
@@ -56,7 +63,8 @@ function processText(text) {
       }
 
       const keys = Object.keys(obj);
-      for (let i = 0; i < keys.length; i++) {
+      const keyCount = keys.length;
+      for (let i = 0; i < keyCount; i++) {
         const key = keys[i];
         let pathId = cmap.get(key);
         if (pathId === undefined) {
@@ -69,13 +77,16 @@ function processText(text) {
 
         const val = obj[key];
 
-        if (val !== null && typeof val === 'object' && !Array.isArray(val)) {
-          stackObjs.push(val);
-          stackParents.push(pathId);
+        if (val !== null && typeof val === 'object' && !isArray(val)) {
+          stackObjs[top] = val;
+          stackParents[top] = pathId;
+          top++;
           continue;
         }
 
-        // Leaf: resolve (once per path) the column slot for its dotted name.
+        // Leaf: resolve (once per path) the column slot for its dotted
+        // name. Resolving before the empty check registers the column
+        // for null and empty-string leaves too.
         let slot = pathSlots[pathId];
         if (slot === -1) {
           const name = pathNames[pathId];
@@ -101,36 +112,45 @@ function processText(text) {
         } else if (t === 'boolean') {
           cells.push(slot, val ? 'true' : 'false');
         } else {
+          // Arrays (the only remaining JSON leaf type): JSON text.
+          // '[]' is non-empty and must be stored; escaping quotes it
+          // only when it contains a comma, quote, LF, or CR.
           cells.push(slot, escapeField(JSON.stringify(val)));
         }
       }
     }
   }
 
-  // Final column order: JavaScript default string sort.
+  // Final column order: JavaScript default string sort (UTF-16 code
+  // units). Each header name is escaped exactly once, here.
   const sortedNames = colNames.slice().sort();
   const nCols = sortedNames.length;
   const remap = new Int32Array(nCols);
   const headerCells = new Array(nCols);
   for (let i = 0; i < nCols; i++) {
-    remap[nameToSlot.get(sortedNames[i])] = i;
-    headerCells[i] = escapeField(sortedNames[i]);
+    const name = sortedNames[i];
+    remap[nameToSlot.get(name)] = i;
+    headerCells[i] = escapeField(name);
   }
 
   const parts = new Array(rowCount + 1);
   parts[0] = headerCells.join(',');
 
+  // Dense emit: one scratch row reused for every output line; only the
+  // slots a row touched are cleared afterwards.
   const scratch = new Array(nCols).fill('');
   const touched = [];
   for (let r = 0; r < rowCount; r++) {
     const cells = rowsCells[r];
-    for (let j = 0; j < cells.length; j += 2) {
+    const cellCount = cells.length;
+    for (let j = 0; j < cellCount; j += 2) {
       const f = remap[cells[j]];
       scratch[f] = cells[j + 1];
       touched.push(f);
     }
     parts[r + 1] = scratch.join(',');
-    for (let k = 0; k < touched.length; k++) {
+    const touchedCount = touched.length;
+    for (let k = 0; k < touchedCount; k++) {
       scratch[touched[k]] = '';
     }
     touched.length = 0;
@@ -139,8 +159,8 @@ function processText(text) {
   return parts.join('\n') + '\n';
 }
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR || '/input';
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
+const inputDir = process.env.MAKEFUN_INPUT_DIR ?? '/input';
+const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 fs.mkdirSync(outputDir, { recursive: true });
 
